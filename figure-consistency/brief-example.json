@@ -1,0 +1,21 @@
+{
+  "reference_rules": "Flat orthographic, no shadow, navy #314D79 strokes, teal #207977 fill, white inner details, rounded joins.",
+  "objects": [
+    {
+      "id": "sample",
+      "mode": "reuse",
+      "source": "sample.svg"
+    },
+    {
+      "id": "sensor",
+      "mode": "edit",
+      "references": [
+        "sensor-source.png",
+        "approved-reference.png"
+      ],
+      "description": "front-facing sensor",
+      "invariants": "one rectangular housing, one continuous waveform",
+      "allowed": "palette and stroke thickness only"
+    }
+  ]
+}
