@@ -1,39 +1,57 @@
-"""Synthetic reference and fault tests only. Python 3.9+."""
-from clean import run,save,sha
-from audit import verify
+"""Synthetic regression and recovery example."""
+import csv,json,sqlite3,sys
 from pathlib import Path
-import csv,json,sys,tempfile,copy
-def demo(p):
-    p.mkdir()
-    lines=["id,metric,x,u"," a ,C,1.00,mg/L","B,C,0,mg/L","c,C,ND,mg/L","d,C,-999,mg/L","e,C,<0.05,mg/L","f,C,10001,mg/L","g,C,3,ppm","h,C,9,mg/L","i,C,2,mg/L","j,P,101,%","k,P,99,%","l,C,1.0000000000000000001,mg/L","m,C,not_a_number,mg/L","n,C,1e-3,g/L","z,Z,1,mg/L",",C,5,mg/L"]
-    (p/"lab.csv").write_text("\n".join(lines),encoding="utf-8-sig")
-    (p/"other.tsv").write_text("code\tmetric\tx\tu\nA\tC\t1000\tµg/L\nI\tC\t3\tmg/L",encoding="utf8")
-    fields={"id":dict(type="text",normalize=["trim","casefold"],source="demo ID is case-insensitive"),
-        "metric":dict(type="text",source="demo assay identifier"),
-        "x":dict(type="number",by="metric",unit="u",source="demo value dictionary",
-          missing={"ND":"not_detected","-999":"missing"},metrics={
-            "C":dict(source="demo concentration",min="0",max="10000",warn_max="8",target="mg/L",
-              units={"µg/L":["0.001","0"],"mg/L":["1","0"],"g/L":["1000","0"],"μg/mL":["1","0"]}),
-            "P":dict(source="demo percent",min="0",max="100",units={"%":["1","0"]},target="%")})}
-    cfg=dict(case_id="example",files=[dict(path="lab.csv"),dict(path="other.tsv",delimiter="\t",map={"code":"id"})],
-        key=["id","metric"],duplicates="first_equivalent",fields=fields)
-    save(p/"plan.json",cfg)
-    def go(dest):return run(p,p/"plan.json",p/dest)
-    q=go("out")
-    assert q["actions"]=={"keep":14,"invalid_key":1,"duplicate":1,"conflict":2} and q["duplicate_groups"]==2
-    with (p/"out/clean.csv").open(encoding="utf8",newline="") as f:
-        data={r["id"]:r["x"] for r in csv.DictReader(f)}
-    assert data==dict(a="1.00",b="0",c="",d="",e="",f="",g="",h="9",j="",k="99",l="1.0000000000000000001",m="",n="1.000",z="")
-    assert q["output_profile"]["x"]["status"]==dict(ok=5,flag=1,missing=1,not_detected=1,censored=1,out_of_range=2,unknown_unit=1,invalid_number=1,unknown_metric=1)
-    assert q==go("again")
-    for name in ["quality.json","clean.csv","ledger.jsonl"]:
-        assert sha(p/"out"/name)==sha(p/"again"/name)
-    (p/"again/clean.csv").write_text("corrupt",encoding="utf8")
-    try:verify(p/"again")
-    except ValueError:pass
-    else:raise AssertionError("tampering not caught")
-    print("Synthetic reference passed:",q["input_rows"],q["output_rows"],q["actions"])
-if __name__=="__main__":
-    if len(sys.argv)>1:demo(Path(sys.argv[1]))
-    else:
-        with tempfile.TemporaryDirectory() as d:demo(Path(d)/"demo")
+from contextlib import closing
+from flow import run,encode
+
+def demo(d):
+    d.mkdir(parents=True)
+    rows=[(str(i),g,x) for i,(g,x) in enumerate(zip('AAAAABBBBB',['1','2','3','4','50','2','3','4','5','6']))]
+    rows+=[rows[0],('10','A','ND'),('11','B','-1'),('12','A','bad')]
+    with (d/'data.csv').open('w',newline='',encoding='utf-8') as f:
+        w=csv.writer(f);w.writerow(['id','batch','score']);w.writerows(rows)
+    with closing(sqlite3.connect(d/'data.db')) as db:
+        db.execute('create table samples(code text, class text, value text)')
+        db.executemany('insert into samples values(?,?,?)',rows[::-1]);db.commit()
+    c=dict(case_id='example',file='data.csv',fields=dict(id='id',group='batch',value='score'),
+           mirror=dict(file='data.db',table='samples',fields=dict(id='code',group='class',value='value')),
+           duplicates='exact_first',missing=dict(value=['ND']),bounds=[0,100],basis='Synthetic batches, unique sample ID',
+           unit='mg',measure='Mass',levels=['A','B'])
+    p=d/'plan.json';out=d/'run'
+    def go():
+        p.write_bytes(encode(c));return run(p,out)
+    def reused():return [i['reused'] for i in json.loads((out/'status.json').read_bytes())['log']]
+    def fail(stage):
+        try:go()
+        except ValueError:
+            r=json.loads((out/'status.json').read_bytes())
+            assert r['state']=='failed' and r['stage']==stage
+        else:raise AssertionError(stage)
+    s=go()
+    a=s['groups']['A']
+    assert (a['mean'],a['median'],a['mean_without_flags'],a['flagged_retained'])==(12,3,2.5,[5])
+    assert s['groups']['B']['mean']==4
+    assert json.loads((out/'clean.json').read_bytes())['flow']==dict(included=10,duplicate=1,missing_value=1,outside_dictionary=1,invalid_number=1)
+    assert go()==s and reused()==[True]*3
+    (out/'clean.json').write_text('{}')
+    assert go()==s and reused()==[True,False,True]
+    c['measure']='x'*70;fail('render')
+    c['measure']='Mass';assert go()==s and reused()==[True]*3
+    c['factor']=.001;c['unit']='g'
+    assert go()['groups']['A']['median']==.003 and reused()==[True,False,False]
+    c['factor']=1;c['unit']='mg'
+    c['mirror']['table']='absent';fail('raw')
+    c['mirror']['table']='samples'
+    with closing(sqlite3.connect(d/'data.db')) as db:
+        db.execute("update samples set value='17' where code='3'");db.commit()
+    fail('clean')
+    with closing(sqlite3.connect(d/'data.db')) as db:
+        db.execute("update samples set value='4' where code='3'");db.commit()
+    assert go()==s
+    if '--welch' in sys.argv:
+        c.update(method='welch',independent=True,assumptions='Synthetic arithmetic check only, skew makes inference unreliable')
+        t=go()['test']['comparisons'][0]
+        assert t['difference']==8 and t['family_ci'][0]<0<t['family_ci'][1]
+        print('Welch example',t)
+    print('PASS: 14 -> 10, audit, IQR, replay, cache corruption, render recovery, rescaling, missing table, mirror mismatch')
+if __name__=='__main__':demo(Path(sys.argv[1]))

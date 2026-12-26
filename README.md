@@ -1,37 +1,57 @@
-# 科研数据清洗与处理 1.1
+# Research Flow 2.0
 
-面向已发表汇总表的逐格清洗、跨表去重和独立复算。入口见 [SKILL.md](SKILL.md)，合成案例见 [demo.py](demo.py)，验证说明见 [SUBMISSION.md](SUBMISSION.md)。
+一个计划分析一个连续响应，可选分类分组与 SQLite 镜像。Python 3.10+ 标准库即可执行描述分析。独立组推断可选 NumPy 和 SciPy 1.11+（采用平台预装兼容版本，外部环境可用 python -m pip install numpy "scipy>=1.11"）。仅处理可信本地表与计划，不联网，不运行输入中的 SQL。更新规则后重跑下列回归测试并记录版本。
 
-若字典确认数学负号与 ASCII 负号等价，可在数值列 normalize 中加入 minus。它也会规范化科学计数法指数中的数学负号；缺失码应按规范化后写法配置。unit_changed 只统计结果有值且单位字符串改变的记录，清空无效值不计为成功换算。
+## 可运行的合成示例
+在本目录执行，example 必须尚不存在：
 
-适用于同构或可按列名映射的已发表汇总表，支持长表按指标选择规则、宽表逐列设置规则。自编 Python 3.9+ 标准库，无需安装、随机数、网络或外部服务。输入根目录只放获准材料。在可写工作目录执行，下列 demo 使用虚构数据。
+    python -B demo.py example
+    python -B flow.py example/plan.json example/replay
+    python -B flow.py example/plan.json example/replay
 
-    S=/skills/weekly-skill
-    python3 -B "$S/demo.py" example
-    python3 -B "$S/stress.py"
-    python3 -B "$S/clean.py" example example/plan.json cleaned
-    python3 -B "$S/audit.py" cleaned
-    python3 -B cleaned/clean.py cleaned cleaned/replay.json rerun
+如有扩展依赖，另运行 python -B demo.py example2 --welch。示例脚本会在新建的示例目录内注入和修复错误。它不会修改正式数据。最小手工输入 data.csv：
 
-本地将 S 换成工具目录。输出目录必须尚不存在，父目录可写。示例输入包括 lab.csv 的 “ a ,C,1.00,mg/L” 和 other.tsv 的 A、C、1000、µg/L。合成字典指定 ID 忽略大小写，后者乘 0.001 等于前者。示意输出保留第一个 1.00，第二个标 duplicate 回指 1.1。共18条输入、14条保留、2条冲突、1条重复和1条缺键。demo.py 含精确参考值、空值原因计数与篡改测试。无参数运行只用临时目录。
+    batch,score
+    A,1
+    A,3
+    B,5
+    B,ND
 
-## 配置
+同目录 plan.json：
 
-参考 example/plan.json 完整样本。以下最小规则适用于输入表头 id,value,unit。所有数值规则建议使用十进制字符串，字典来源换为实际位置。
+    {"case_id":"toy","file":"data.csv","fields":{"group":"batch","value":"score"},"unit":"mg","measure":"Mass","basis":"synthetic independent samples; one row per measurement","missing":{"value":["ND"]}}
 
-    {"case_id":"sample","files":[{"path":"data.csv"}],"key":["id"],"duplicates":"review","fields":{
-      "id":{"type":"text","source":"demo §1","normalize":["trim"]},
-      "value":{"type":"number","source":"demo §2","unit":"unit","units":{"mg/L":["1","0"],"µg/L":["0.001","0"]},"target":"mg/L","min":"0","missing":{"ND":"not_detected","-999":"missing"}}
-    }}
+运行 python -B flow.py plan.json run。示意输出：4 条记录中纳入 3 条，A 中位数 2 mg，B 单例 5 mg，B 的样本标准差为 null。单例区间退化为一点，不能据此推断差异。
 
-files 依次指定 path（相对输入根）、encoding（默认 utf-8-sig）、delimiter（默认逗号）、map（源表头到规范名）。列须恰好覆盖 fields 和独立单位列，不可静默丢列。无变化的列也声明 text、normalize 为空数组。字段默认 trim；可按顺序用 trim、spaces、nfkc、casefold。规范化之后判 missing 字符串映射，再用 aliases 精确改写；文本可选 allowed 列表。空串默认为 missing。勿把不同含义的缺失码合并。date 必填 Python strptime 的 format，偏移时间转 UTC，纯日期不增时刻。含时区名称、夏令时歧义或混合格式请先适配。
+## 字段与规则
+- file 相对计划解析，CSV 为 UTF-8 可带 BOM，首行为唯一列名，delimiter 默认逗号。指定 table 则读取 SQLite 普通表。适用于可装入内存的静态快照（先关闭写入并合并 WAL）。仅支持文本、有限数值和空值。库表记录序号为本次读取顺序，逐行复查依据 raw 快照。
+- fields 以 value、可选 group 和 id 映射原列名。缺 group 列按 All 汇总。指定的 id 必填，按去外围空格后的文本匹配。missing 按逻辑字段列出字符串码，空白和 NULL 总为缺失。数值乘正 factor（默认 1）后按 unit 及可选闭区间 bounds 核查。只允许单一输入单位。
+- duplicates 默认 keep。exact_first 仅供经确认唯一的 id，相同 ID 且整行相同保留首次，冲突停止。重复归因优先，其他排除按字段缺失、无效数字、字典越界顺序。flags 可重叠；flow 互斥。组内 n≥4 用线性分位数和 1.5 IQR 标记，保留在主分析中。敏感性均值仅作诊断。
+- mirror 是另一快照的 file、可选 table、fields 等覆盖设置，必须另给 file。按标准化 ID、组、数值、排除原因及重数比较；同时比较无效数值原词，不验证未映射列。异构关联另做。levels 可指定全部组字符串顺序。图最多 30 组，长标签须缩写附对照。
+- method 默认 describe。welch 需 independent 为 true 与非空 assumptions，至少两组、每组至少三个非恒定观测，最多 66 对。各对双侧 Welch t，Holm 校正 p，Bonferroni 同时区间。数值门槛不保证设计成立。多终点、配对和重复测量须另行处理。
 
-number 可设 decimal 为逗号、integer 为 true。units 将源单位映射到 [乘数,偏移]，先换算再核验 min/max 闭区间、warn_min/warn_max 软阈值。unit_ops 规范化单位，勿对 SI 前缀全局变换大小写。by 指向已定义的指标列，metrics 以规范化后指标值覆盖字段规则，嵌套 missing、units 等为整项替换。未知指标、非法值、未知单位、检出限和硬越界留空并保留原值，flag 保留。若要求不同处理，必须按工单适配。字段旁共用单位列、推导单位、单格复合量须先拆分。严格解析不支持千位符，绝对指数上限500，数值文本上限150字符。
+## 复核与恢复
+只使用独立目录，计划及原始输入在目录外。先查 status.json，失败时仅查 stage、error 和 log，不能使用旧文件。改正后重跑同一命令。前三阶段的 .cache 对照代码、环境、输入依赖和产物哈希，损坏则重建，绘图和报告始终重做。禁止并发共用目录。缓存用于发现意外变化，不防恶意改写。
+raw.json 为原始值快照，clean.json 的 record 是从 1 开始的记录号，stats.json 的 records 回指原行。figure.svg 的 m0、q0 对应 levels 第一组中位数与四分位段。manifest.json 记录来源、线性轴端点和产物摘要；横坐标为 300+560×(值−下限)/(上限−下限)。report.md 由统计表直接生成。发布前按 SKILL.md 检查图件、隐私、结果合同、来源和解释。
 
-key 为复合键数组，编号应使用 text。默认 review 隔离所有同键组，first_equivalent 仅在全字段状态、值和单位等价时按文件及记录顺序留首条；空值还要求原记号一致。不同值整组隔离。不要将行级出处当业务键；源文件与记录序号已保留。未分组的缺键行独立隔离。对未指定的近似别名需证据决定。所有行驻内存，超大表需外部排序或数据库分组，不能分块独立去重。
+## 联合计划与发布检查（2.0）
+在全新目录运行 python -B test_panel.py trial。脚本会生成合成表、数据库和多种故障，gold 是首个示例。最小联合计划如下，保存到 trial/panel.json。
 
-## 输出与复跑
+    {"case_id":"tiny","basis":"Synthetic specimens","source":{"file":"tiny.csv","columns":{"X":"x","Y":"y"},"group":"g"},"metrics":{"X":{"unit":"cm"},"Y":{"unit":"g"}},"pairs":[["X","Y"]]}
 
-clean.csv 用 UTF-8，_row_id 是文件序号.逻辑记录序号，从1起。按文本导入防止表格软件改变编号或执行公式。ledger.jsonl 包含原行、源结束行、规范键、状态、同组首行、原值、新值、前后单位及规则来源。quality.json 的 input_profile 包括隔离行，output_profile 只计算 keep 行。blank 是结果为空的数量，不能把全部空值解释为未测。changed 是原字符串或单位发生变化的格数。单位列附在测量字段下。manifest.json 记录依赖、摘要和顺序，input-*.bin 是原字节副本，rules.json 为原计划。replay.json 仅更改输入路径。audit.py 核对哈希、原行、清洗行、字段统计和行数守恒，不能证明字典本身正确。日志和快照仅在授权范围保存。
+在计划同目录保存 tiny.csv，运行 python -B panel.py trial/panel.json trial/new。
 
-所有检查通过后才将临时目录改名。格式损坏、权限不足、规则错误等失败时保留原件，记录 stderr 和文件位置，纠正后换目录重跑。增量更新需把历史快照与新增表按原顺序一起重跑，按主键比较前后差异。升级时保留版本、修改原因与示例回归结果。
+    g,x,y
+    A,1,3
+    A,2,2
+    A,3,1
+
+示例应得到 n=3、两种相关均为 −1，样本小，仅作算术检查。实际运行按字典替换。source 可加 table、delimiter、id、missing（分组与 ID 缺失码）、factors（按 X、Y 等指标名指定正换算系数）。可选 mirror 与 source 独立填写同结构，如 {"file":"other.db","table":"obs","group":"class","columns":{"X":"length","Y":"mass"}}。两侧 group、id 角色必须相同，按规范化行向量与重数核对，允许乱序。仅比较声明列，缺失码合并，有限数值按转换后的浮点精确比较。重复策略 duplicates 置顶，默认保留。metrics 每项可加 missing 字符串数组及换算后 bounds。pairs 为预先选定的指标对，最多 30 个指标，短标签便于绘图。无分组则省略 group。
+
+panel_status.json 记录输入摘要、SQL、字段、阶段和文件哈希。source.json 与 mirror.json 为快照，differences.json 为差异及双方一基记录序号。summary.json 的 metrics 含分母、排除流向和分布，pairs 的 group=null 为合并值。每对只取两列同时合格的同行数据，Spearman 使用平均秩，少于三对或常数返回 null。pair*.svg 展示合并散点，悬停定位原行。m00 等子目录保存单指标结果。只做描述，缺失与重复可能导致偏差。按数据许可发布，若不得发布快照请留在工作区，另交允许的汇总与重跑脚本。重放时保留原输入与原计划相对结构，指定新目录。单项恢复可直接使用 m00.json 与 flow.py，迁移机器须改绝对路径，不能混用旧总报告。禁止并发写入。异常阶段先查看 panel_status，再按字典核对映射、静态库和编码，修复后换新目录。
+
+release.py 接收 case.json、发布目录和清单。以下仅示意合同要求 n、plot 时的写法，实际须逐字段重编。path 用数组表示嵌套键或数组下标。类型支持 string、number、integer、object、array、boolean、null。enum 限定枚举，artifact 核查相对文件非空，from 对照来源 JSON，可指定绝对容差 atol。panels 验证原封发布的子目录，部分结果需审核后显式 allow_partial。清单不自动解释自然语言或验证科研判断。
+
+    {"fields":[{"path":["n"],"type":"integer","from":["run/summary.json",["pairs",0,"n"]]},{"path":["plot"],"type":"string","artifact":true}],"files":["run/report.md"],"panels":["run"]}
+
+维护时执行 demo.py 和 test_panel.py，保留解释器与可选依赖版本。只读静态库，输入规模受内存及每指标一份快照的磁盘占用限制。若 SQLite 接口失败，先确认库路径、表名和只读权限。无法复核的数据源单列为缺口。
